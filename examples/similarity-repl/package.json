@@ -1,0 +1,16 @@
+{
+  "name": "ternlight-similarity-repl",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Interactive terminal REPL for exploring what ternlight considers semantically similar.",
+  "type": "module",
+  "scripts": {
+    "start": "node repl.mjs"
+  },
+  "dependencies": {
+    "@ternlight/base": "^0.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
