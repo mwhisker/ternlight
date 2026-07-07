@@ -9,9 +9,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { embed, cosineSim, engineInfo } from '@ternlight/base';
+import * as ternBase from '@ternlight/base';
+import * as ternMini from '@ternlight/mini';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+// Two model tiers, same API. base = 7 MB wire / quality tier, mini = 5 MB / fast
+// tier. Every query shows both; :engine picks which one drives sort order.
+const ENGINES = {
+  base: { mod: ternBase, label: 'base (7MB, quality tier)' },
+  mini: { mod: ternMini, label: 'mini (5MB, small/fast tier)' },
+};
+let activeEngine = 'base';
+const otherOf = (name) => (name === 'base' ? 'mini' : 'base');
 
 // Real corpus already shipped in this repo for the project's own quality
 // eval — 100 real MS MARCO-style user queries, no download required.
@@ -53,14 +63,20 @@ const DEMOS = {
   ],
 };
 
-// corpus entries: { text, vec }
+// corpus entries: { text, vecs: { base?, mini? } } — embeddings are computed
+// lazily per engine so switching/comparing doesn't force a full re-embed.
 let corpus = [];
 
 function addToCorpus(texts) {
   for (const text of texts) {
     if (corpus.some((e) => e.text === text)) continue;
-    corpus.push({ text, vec: embed(text) });
+    corpus.push({ text, vecs: {} });
   }
+}
+
+function vecFor(entry, engineName) {
+  if (!entry.vecs[engineName]) entry.vecs[engineName] = ENGINES[engineName].mod.embed(entry.text);
+  return entry.vecs[engineName];
 }
 
 function bar(sim) {
@@ -74,14 +90,20 @@ function rank(query) {
     console.log('Corpus is empty. Use :add <sentence> or :demo cases | :demo accounts | :demo msmarco | :demo stsb');
     return;
   }
-  const q = embed(query);
+  const primary = activeEngine;
+  const secondary = otherOf(primary);
+  const qPrimary = ENGINES[primary].mod.embed(query);
+
   const scored = corpus
-    .map((e) => ({ text: e.text, sim: cosineSim(q, e.vec) }))
+    .map((e) => ({ e, sim: ENGINES[primary].mod.cosineSim(qPrimary, vecFor(e, primary)) }))
     .sort((a, b) => b.sim - a.sim);
   const top = scored.slice(0, 15);
-  console.log(`\n  query: "${query}"  (top ${top.length} of ${scored.length})\n`);
-  for (const { text, sim } of top) {
-    console.log(`  ${sim.toFixed(3)}  ${bar(sim)}  ${text}`);
+
+  const qSecondary = ENGINES[secondary].mod.embed(query);
+  console.log(`\n  query: "${query}"  (top ${top.length} of ${scored.length}, sorted by ${primary})\n`);
+  for (const { e, sim } of top) {
+    const simOther = ENGINES[secondary].mod.cosineSim(qSecondary, vecFor(e, secondary));
+    console.log(`  ${sim.toFixed(3).padStart(6)}  ${bar(sim)}  [${secondary} ${simOther.toFixed(3).padStart(6)}]  ${e.text}`);
   }
   console.log();
 }
@@ -92,8 +114,13 @@ function compare(input) {
     console.log('Usage: :cmp first sentence :: second sentence');
     return;
   }
-  const sim = cosineSim(embed(parts[0]), embed(parts[1]));
-  console.log(`\n  ${sim.toFixed(3)}  ${bar(sim)}\n  "${parts[0]}"  vs  "${parts[1]}"\n`);
+  console.log(`\n  "${parts[0]}"  vs  "${parts[1]}"\n`);
+  for (const name of ['base', 'mini']) {
+    const { mod } = ENGINES[name];
+    const sim = mod.cosineSim(mod.embed(parts[0]), mod.embed(parts[1]));
+    console.log(`  ${name.padEnd(4)}  ${sim.toFixed(3).padStart(6)}  ${bar(sim)}`);
+  }
+  console.log();
 }
 
 // ── Generic dataset loading ──────────────────────────────────────────────────
@@ -227,27 +254,35 @@ function calibrate(argPath) {
     return;
   }
 
-  const vecCache = new Map();
-  const vec = (s) => {
-    if (!vecCache.has(s)) vecCache.set(s, embed(s));
-    return vecCache.get(s);
-  };
-
-  const rows = pairs.map(({ s1, s2, score }) => ({ s1, s2, gold: score, model: cosineSim(vec(s1), vec(s2)) }));
-  const rho = spearman(rows.map((r) => r.gold), rows.map((r) => r.model));
-
   console.log(`\n  calibrated against: ${path.relative(process.cwd(), filePath)}`);
-  console.log(`  pairs:              ${rows.length}`);
-  console.log(`  spearman(model vs human gold): ${rho.toFixed(4)}\n`);
+  console.log(`  pairs:              ${pairs.length}\n`);
 
-  const byGoldDesc = [...rows].sort((a, b) => b.gold - a.gold);
-  console.log('  highest-gold-similarity pairs:');
-  for (const r of byGoldDesc.slice(0, 3)) {
-    console.log(`    gold=${r.gold.toFixed(2)}  model=${r.model.toFixed(3)}  "${r.s1}" / "${r.s2}"`);
+  const results = {};
+  for (const name of ['base', 'mini']) {
+    const { mod } = ENGINES[name];
+    const vecCache = new Map();
+    const vec = (s) => {
+      if (!vecCache.has(s)) vecCache.set(s, mod.embed(s));
+      return vecCache.get(s);
+    };
+    const rows = pairs.map(({ s1, s2, score }) => ({ s1, s2, gold: score, model: mod.cosineSim(vec(s1), vec(s2)) }));
+    const rho = spearman(rows.map((r) => r.gold), rows.map((r) => r.model));
+    results[name] = { rows, rho };
+    console.log(`  spearman(${name.padEnd(4)} vs human gold): ${rho.toFixed(4)}`);
   }
-  console.log('  lowest-gold-similarity pairs:');
+  console.log(`  delta (base - mini):              ${(results.base.rho - results.mini.rho).toFixed(4)}`);
+  console.log(`  (README's teacher-fidelity claim: base 0.844 vs mini 0.820 — this measures agreement with\n   human judgments directly, so the numbers won't match exactly, but the ordering should.)\n`);
+
+  const byGoldDesc = [...results.base.rows].sort((a, b) => b.gold - a.gold);
+  console.log('  highest-gold-similarity pairs (base / mini model scores):');
+  for (const r of byGoldDesc.slice(0, 3)) {
+    const rMini = results.mini.rows.find((x) => x.s1 === r.s1 && x.s2 === r.s2);
+    console.log(`    gold=${r.gold.toFixed(2)}  base=${r.model.toFixed(3)}  mini=${rMini.model.toFixed(3)}  "${r.s1}" / "${r.s2}"`);
+  }
+  console.log('  lowest-gold-similarity pairs (base / mini model scores):');
   for (const r of byGoldDesc.slice(-3).reverse()) {
-    console.log(`    gold=${r.gold.toFixed(2)}  model=${r.model.toFixed(3)}  "${r.s1}" / "${r.s2}"`);
+    const rMini = results.mini.rows.find((x) => x.s1 === r.s1 && x.s2 === r.s2);
+    console.log(`    gold=${r.gold.toFixed(2)}  base=${r.model.toFixed(3)}  mini=${rMini.model.toFixed(3)}  "${r.s1}" / "${r.s2}"`);
   }
   console.log();
 }
@@ -256,14 +291,15 @@ function help() {
   console.log(`
   Type any sentence to rank it against the current corpus.
 
+  :engine [base|mini]      show/switch which tier drives ranking & sort order (both scores always shown)
   :add <sentence>          add a sentence to the corpus
-  :cmp <a> :: <b>          similarity of two sentences directly (no corpus needed)
+  :cmp <a> :: <b>          similarity of two sentences directly, both engines (no corpus needed)
   :demo cases              load sample support-case sentences
   :demo accounts           load sample company names + real aliases (see how names behave!)
   :demo msmarco            load 100 real queries already shipped in this repo's own eval corpus
   :demo stsb               load ~2.5k unique sentences from STS Benchmark (run fetch-stsb.mjs first)
   :load <path>             load a corpus from a local .json (array of strings/{text}), .csv (STS-B style pairs), or .txt (one per line)
-  :calibrate [path.csv]    Spearman correlation of model similarity vs human gold scores (default: STS Benchmark)
+  :calibrate [path.csv]    Spearman correlation vs human gold scores, base AND mini side by side (default: STS Benchmark)
   :list                    show the current corpus
   :clear                   empty the corpus
   :help                    this help
@@ -286,6 +322,16 @@ function handle(line) {
     const [cmd] = input.split(/\s+/);
     const arg = input.slice(cmd.length).trim();
     switch (cmd) {
+      case ':engine':
+        if (!arg) {
+          console.log(`Active: ${activeEngine}`);
+          for (const name of ['base', 'mini']) console.log(`  ${name.padEnd(4)}  ${ENGINES[name].label}  —  ${ENGINES[name].mod.engineInfo()}`);
+          return;
+        }
+        if (!ENGINES[arg]) return console.log(`Unknown engine "${arg}". Use base or mini.`);
+        activeEngine = arg;
+        console.log(`Active engine: ${activeEngine} (${ENGINES[activeEngine].label})`);
+        return;
       case ':add':
         if (!arg) return console.log('Usage: :add <sentence>');
         addToCorpus([arg]);
@@ -334,7 +380,10 @@ function handle(line) {
   rank(input);
 }
 
-console.log(`ternlight similarity REPL — ${engineInfo()}`);
+console.log('ternlight similarity REPL');
+console.log(`  base  (7MB, quality tier): ${ternBase.engineInfo()}`);
+console.log(`  mini  (5MB, small/fast):   ${ternMini.engineInfo()}`);
+console.log(`Active engine: ${activeEngine}. Every query shows both scores; use :engine to switch the primary/sort one.`);
 console.log('Loaded "cases" demo corpus. Type a sentence to see what matches, or :help for commands.\n');
 addToCorpus(DEMOS.cases);
 

@@ -11,15 +11,17 @@ npm start
 ```
 
 Type any sentence to rank it against the in-memory corpus (a sample set of
-support-case sentences is preloaded):
+support-case sentences is preloaded). Both model tiers are loaded — `base`
+(7 MB, quality) and `mini` (5 MB, small/fast) — and every query shows both;
+the bracketed number is the non-active engine's score for the same entry:
 
 ```
 > cant sign into my account
 
-  0.582  █████████████████·············  How do I reset my account credentials?
-  0.523  ████████████████··············  I forgot my password and cannot log in
-  0.440  █████████████·················  How do I add a new user to my team account?
-  0.280  ████████······················  Please cancel my subscription at the end of the month
+  0.582  █████████████████·············  [mini  0.571]  How do I reset my account credentials?
+  0.523  ████████████████··············  [mini  0.412]  I forgot my password and cannot log in
+  0.440  █████████████·················  [mini  0.447]  How do I add a new user to my team account?
+  0.280  ████████······················  [mini  0.252]  Please cancel my subscription at the end of the month
   ...
 ```
 
@@ -27,17 +29,33 @@ support-case sentences is preloaded):
 
 | Command | Effect |
 |---|---|
-| `<any text>` | rank it against the current corpus (top 15 shown) |
+| `<any text>` | rank it against the current corpus (top 15 shown, both engines' scores) |
+| `:engine [base\|mini]` | show or switch which tier drives ranking/sort order — both scores are always shown regardless |
 | `:add <sentence>` | add a sentence to the corpus |
-| `:cmp <a> :: <b>` | similarity of two sentences directly, no corpus needed |
+| `:cmp <a> :: <b>` | similarity of two sentences directly with both engines, no corpus needed |
 | `:demo cases` | load sample support-case sentences |
 | `:demo accounts` | load sample company names + real aliases |
 | `:demo msmarco` | load 100 real queries already shipped in this repo's own eval corpus — zero download |
 | `:demo stsb` | load ~2.5k unique sentences from the STS Benchmark (run the fetch script first, see below) |
 | `:load <path>` | load your own corpus from a `.json` (array of strings or `{text}` objects), `.csv` (STS-B-style pairs), or `.txt` (one sentence per line) |
-| `:calibrate [path.csv]` | Spearman correlation of model similarity vs. human gold scores (defaults to the STS Benchmark) |
+| `:calibrate [path.csv]` | Spearman correlation of model similarity vs. human gold scores, **for both engines side by side** (defaults to the STS Benchmark) |
 | `:list` / `:clear` | show / empty the corpus |
 | `:help` / `:quit` | help / exit |
+
+## Comparing base (7 MB) vs. mini (5 MB)
+
+Both tiers share the same API and both output 384-dim vectors, so they're
+directly comparable. Nothing to configure — both are loaded at startup, and
+every ranked result and `:cmp` shows both scores. `:engine` only changes
+which one determines *sort order*; the corpus doesn't need reloading when you
+switch since embeddings are cached per engine, per sentence.
+
+For a quantitative comparison rather than eyeballing individual queries, run
+`:calibrate` (see below) — it reports each tier's Spearman correlation
+against 1379 human similarity judgments, e.g. on one run: `base 0.7943` vs.
+`mini 0.7533`, the same direction as the project's own claimed teacher-fidelity
+numbers (0.844 vs. 0.820). Note `:calibrate` embeds ~2700 unique sentences
+with *both* engines, so it takes something like a minute.
 
 ## Testing against a larger, real corpus
 

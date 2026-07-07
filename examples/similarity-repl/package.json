@@ -8,7 +8,8 @@
     "start": "node repl.mjs"
   },
   "dependencies": {
-    "@ternlight/base": "^0.1.0"
+    "@ternlight/base": "^0.1.0",
+    "@ternlight/mini": "^0.1.0"
   },
   "engines": {
     "node": ">=18"
